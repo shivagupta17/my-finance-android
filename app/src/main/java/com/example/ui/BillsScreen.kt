@@ -27,8 +27,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.Bill
 import com.example.data.model.BillPayment
+import com.example.ui.components.ScreenLayoutDefaults
 import com.example.viewmodel.TrackerViewModel
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -41,9 +43,9 @@ fun BillsScreen(
     viewModel: TrackerViewModel,
     modifier: Modifier = Modifier
 ) {
-    val bills by viewModel.bills.collectAsState()
-    val billPayments by viewModel.billPayments.collectAsState()
-    val selectedMonthYear by viewModel.selectedMonthYear.collectAsState()
+    val bills by viewModel.bills.collectAsStateWithLifecycle()
+    val billPayments by viewModel.billPayments.collectAsStateWithLifecycle()
+    val selectedMonthYear by viewModel.selectedMonthYear.collectAsStateWithLifecycle()
 
     var showAddEditDialog by remember { mutableStateOf(false) }
     var selectedBillForEdit by remember { mutableStateOf<Bill?>(null) }
@@ -188,7 +190,7 @@ fun BillsScreen(
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 80.dp)
+                        contentPadding = PaddingValues(bottom = ScreenLayoutDefaults.ContentBottomPaddingWithFab)
                     ) {
                         items(items = filteredBills, key = { it.id }) { bill ->
                             BillRowItem(
@@ -267,7 +269,7 @@ fun BillsScreen(
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 80.dp)
+                        contentPadding = PaddingValues(bottom = ScreenLayoutDefaults.ContentBottomPaddingWithFab)
                     ) {
                         groupedBillPayments.forEach { (monthName, paymentsInMonth) ->
                             item(key = "header_$monthName") {
@@ -317,7 +319,10 @@ fun BillsScreen(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(24.dp)
+                    .padding(
+                        end = ScreenLayoutDefaults.FabEndPadding,
+                        bottom = ScreenLayoutDefaults.FabBottomPadding
+                    )
                     .testTag("add_bill_fab"),
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary
@@ -331,7 +336,10 @@ fun BillsScreen(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(24.dp)
+                    .padding(
+                        end = ScreenLayoutDefaults.FabEndPadding,
+                        bottom = ScreenLayoutDefaults.FabBottomPadding
+                    )
                     .testTag("add_historical_bill_payment_fab"),
                 containerColor = MaterialTheme.colorScheme.secondary,
                 contentColor = MaterialTheme.colorScheme.onSecondary

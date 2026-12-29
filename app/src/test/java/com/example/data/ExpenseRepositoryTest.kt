@@ -40,7 +40,8 @@ class ExpenseRepositoryTest {
             subscriptionDao = db.subscriptionDao(),
             subscriptionPaymentDao = db.subscriptionPaymentDao(),
             billPaymentDao = db.billPaymentDao(),
-            expenseDao = db.expenseDao()
+            expenseDao = db.expenseDao(),
+            detectedTransactionDao = db.detectedTransactionDao()
         )
     }
 

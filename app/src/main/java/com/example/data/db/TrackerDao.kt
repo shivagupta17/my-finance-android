@@ -11,6 +11,7 @@ import com.example.data.model.Subscription
 import com.example.data.model.SubscriptionPayment
 import com.example.data.model.BillPayment
 import com.example.data.model.Expense
+import com.example.data.model.DetectedTransaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -26,6 +27,9 @@ interface BillDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBill(bill: Bill): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBills(bills: List<Bill>)
 
     @Update
     suspend fun updateBill(bill: Bill)
@@ -54,6 +58,9 @@ interface SubscriptionDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSubscription(subscription: Subscription): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertSubscriptions(subscriptions: List<Subscription>)
+
     @Update
     suspend fun updateSubscription(subscription: Subscription)
 
@@ -71,6 +78,9 @@ interface SubscriptionPaymentDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertPayment(payment: SubscriptionPayment): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPayments(payments: List<SubscriptionPayment>)
 
     @Query("DELETE FROM subscription_payments WHERE id = :id")
     suspend fun deletePaymentById(id: Int)
@@ -102,6 +112,9 @@ interface BillPaymentDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBillPayment(payment: BillPayment): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBillPayments(payments: List<BillPayment>)
+
     @Query("DELETE FROM bill_payments WHERE id = :id")
     suspend fun deleteBillPaymentById(id: Int)
 
@@ -132,6 +145,9 @@ interface ExpenseDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertExpense(expense: Expense): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertExpenses(expenses: List<Expense>)
+
     @Update
     suspend fun updateExpense(expense: Expense)
 
@@ -144,4 +160,44 @@ interface ExpenseDao {
     @Query("DELETE FROM expenses")
     suspend fun deleteAllExpenses()
 }
+
+@Dao
+interface DetectedTransactionDao {
+    @Query("SELECT * FROM detected_transactions WHERE status = 'PENDING' ORDER BY timestamp DESC")
+    fun getPendingTransactions(): Flow<List<DetectedTransaction>>
+
+    @Query("SELECT * FROM detected_transactions ORDER BY timestamp DESC")
+    fun getAllTransactions(): Flow<List<DetectedTransaction>>
+
+    @Query("SELECT * FROM detected_transactions WHERE id = :id")
+    suspend fun getTransactionById(id: Int): DetectedTransaction?
+
+    @Query("SELECT * FROM detected_transactions WHERE status = 'PENDING' ORDER BY timestamp DESC")
+    suspend fun getPendingTransactionsList(): List<DetectedTransaction>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransaction(transaction: DetectedTransaction): Long
+
+    @Update
+    suspend fun updateTransaction(transaction: DetectedTransaction)
+
+    @Query("SELECT * FROM detected_transactions WHERE rawSender = :rawSender AND rawMessage = :rawMessage AND timestamp >= :sinceTimestamp ORDER BY timestamp DESC LIMIT 1")
+    suspend fun findRecentDuplicate(rawSender: String, rawMessage: String, sinceTimestamp: Long): DetectedTransaction?
+
+    @Query("UPDATE detected_transactions SET status = 'PROCESSED' WHERE id = :id AND status = 'PENDING'")
+    suspend fun markProcessedIfPending(id: Int): Int
+
+    @Query("UPDATE detected_transactions SET status = :status WHERE id = :id")
+    suspend fun updateTransactionStatus(id: Int, status: String)
+
+    @Delete
+    suspend fun deleteTransaction(transaction: DetectedTransaction)
+
+    @Query("DELETE FROM detected_transactions WHERE id = :id")
+    suspend fun deleteTransactionById(id: Int)
+
+    @Query("DELETE FROM detected_transactions")
+    suspend fun deleteAllTransactions()
+}
+
 

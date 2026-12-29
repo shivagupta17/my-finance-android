@@ -1,23 +1,37 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
+import com.example.data.db.AppDatabase
 import com.example.data.db.BillDao
 import com.example.data.db.SubscriptionDao
 import com.example.data.db.SubscriptionPaymentDao
 import com.example.data.db.BillPaymentDao
 import com.example.data.db.ExpenseDao
+import com.example.data.db.DetectedTransactionDao
 import com.example.data.model.Bill
 import com.example.data.model.Subscription
 import com.example.data.model.SubscriptionPayment
 import com.example.data.model.BillPayment
 import com.example.data.model.Expense
+import com.example.data.model.DetectedTransaction
 import kotlinx.coroutines.flow.Flow
+
+data class BackupSnapshot(
+    val bills: List<Bill>,
+    val subscriptions: List<Subscription>,
+    val billPayments: List<BillPayment>,
+    val subscriptionPayments: List<SubscriptionPayment>,
+    val expenses: List<Expense>
+)
 
 class TrackerRepository(
     private val billDao: BillDao,
     private val subscriptionDao: SubscriptionDao,
     private val subscriptionPaymentDao: SubscriptionPaymentDao,
     private val billPaymentDao: BillPaymentDao,
-    private val expenseDao: ExpenseDao
+    private val expenseDao: ExpenseDao,
+    private val detectedTransactionDao: DetectedTransactionDao,
+    private val database: AppDatabase? = null
 ) {
     // Bills API
     val allBills: Flow<List<Bill>> = billDao.getAllBills()
@@ -85,11 +99,50 @@ class TrackerRepository(
 
     suspend fun deleteExpenseById(id: Int) = expenseDao.deleteExpenseById(id)
 
+    // Detected Transactions API
+    val pendingDetectedTransactions: Flow<List<DetectedTransaction>> = detectedTransactionDao.getPendingTransactions()
+    val allDetectedTransactions: Flow<List<DetectedTransaction>> = detectedTransactionDao.getAllTransactions()
+
+    suspend fun getDetectedTransactionById(id: Int): DetectedTransaction? = detectedTransactionDao.getTransactionById(id)
+    suspend fun insertDetectedTransaction(transaction: DetectedTransaction): Long = detectedTransactionDao.insertTransaction(transaction)
+    suspend fun updateDetectedTransaction(transaction: DetectedTransaction) = detectedTransactionDao.updateTransaction(transaction)
+    suspend fun updateDetectedTransactionStatus(id: Int, status: String) = detectedTransactionDao.updateTransactionStatus(id, status)
+    suspend fun markDetectedTransactionProcessedIfPending(id: Int): Boolean = detectedTransactionDao.markProcessedIfPending(id) > 0
+    suspend fun deleteDetectedTransaction(transaction: DetectedTransaction) = detectedTransactionDao.deleteTransaction(transaction)
+    suspend fun deleteDetectedTransactionById(id: Int) = detectedTransactionDao.deleteTransactionById(id)
+
+    suspend fun getBackupSnapshot(): BackupSnapshot {
+        return BackupSnapshot(
+            bills = billDao.getAllBillsList(),
+            subscriptions = subscriptionDao.getAllSubscriptionsList(),
+            billPayments = billPaymentDao.getAllBillPaymentsList(),
+            subscriptionPayments = subscriptionPaymentDao.getAllPaymentsList(),
+            expenses = expenseDao.getAllExpensesList()
+        )
+    }
+
+    suspend fun replaceAllDataAtomic(snapshot: BackupSnapshot) {
+        val block: suspend () -> Unit = {
+            clearAllData()
+            if (snapshot.bills.isNotEmpty()) billDao.insertBills(snapshot.bills)
+            if (snapshot.subscriptions.isNotEmpty()) subscriptionDao.insertSubscriptions(snapshot.subscriptions)
+            if (snapshot.billPayments.isNotEmpty()) billPaymentDao.insertBillPayments(snapshot.billPayments)
+            if (snapshot.subscriptionPayments.isNotEmpty()) subscriptionPaymentDao.insertPayments(snapshot.subscriptionPayments)
+            if (snapshot.expenses.isNotEmpty()) expenseDao.insertExpenses(snapshot.expenses)
+        }
+        if (database != null) {
+            database.withTransaction { block() }
+        } else {
+            block()
+        }
+    }
+
     suspend fun clearAllData() {
         billDao.deleteAllBills()
         subscriptionDao.deleteAllSubscriptions()
         subscriptionPaymentDao.deleteAllPayments()
         billPaymentDao.deleteAllBillPayments()
         expenseDao.deleteAllExpenses()
+        detectedTransactionDao.deleteAllTransactions()
     }
 }

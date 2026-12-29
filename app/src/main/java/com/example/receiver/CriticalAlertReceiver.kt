@@ -16,7 +16,9 @@ import com.example.data.model.BillPayment
 import com.example.data.model.SubscriptionPayment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -62,51 +64,57 @@ class CriticalAlertReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        val appContext = context.applicationContext
         val pendingResult = goAsync()
 
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
-                val db = AppDatabase.getDatabase(context)
-                when (action) {
-                    ACTION_CHECK_ALERTS -> {
-                        checkAndNotify(context, db)
-                        // Reschedule the next check so that it runs periodically even when app is closed/in background
-                        scheduleNextCheck(context, 1)
-                    }
-                    Intent.ACTION_BOOT_COMPLETED -> {
-                        // Restart periodic check
-                        scheduleNextCheck(context, 1)
-                        
-                        // Reschedule all active bill reminders
-                        val bills = db.billDao().getAllBillsList()
-                        bills.forEach { bill ->
-                            ReminderScheduler.scheduleBillReminder(context, bill)
+                withTimeoutOrNull(7_500L) {
+                    val db = AppDatabase.getDatabase(appContext)
+                    when (action) {
+                        ACTION_CHECK_ALERTS -> {
+                            checkAndNotify(appContext, db)
+                            // Reschedule the next check so that it runs periodically even when app is closed/in background
+                            scheduleNextCheck(appContext, 1)
                         }
-                        
-                        // Reschedule all active subscription reminders
-                        val subscriptions = db.subscriptionDao().getAllSubscriptionsList()
-                        subscriptions.forEach { sub ->
-                            ReminderScheduler.scheduleSubscriptionReminder(context, sub)
+                        Intent.ACTION_BOOT_COMPLETED -> {
+                            // Restart periodic check
+                            scheduleNextCheck(appContext, 1)
+
+                            // Reschedule all active bill reminders
+                            val bills = db.billDao().getAllBillsList()
+                            bills.forEach { bill ->
+                                ReminderScheduler.scheduleBillReminder(appContext, bill)
+                            }
+
+                            // Reschedule all active subscription reminders
+                            val subscriptions = db.subscriptionDao().getAllSubscriptionsList()
+                            subscriptions.forEach { sub ->
+                                ReminderScheduler.scheduleSubscriptionReminder(appContext, sub)
+                            }
                         }
-                    }
-                    ACTION_MARK_PAID -> {
-                        val itemId = intent.getIntExtra(EXTRA_ITEM_ID, -1)
-                        val itemType = intent.getStringExtra(EXTRA_ITEM_TYPE)
-                        if (itemId != -1 && itemType != null) {
-                            handleMarkPaid(context, db, itemId, itemType, intent)
+                        ACTION_MARK_PAID -> {
+                            val itemId = intent.getIntExtra(EXTRA_ITEM_ID, -1)
+                            val itemType = intent.getStringExtra(EXTRA_ITEM_TYPE)
+                            if (itemId != -1 && itemType != null) {
+                                handleMarkPaid(appContext, db, itemId, itemType, intent)
+                            }
                         }
-                    }
-                    ACTION_SNOOZE_ALERT -> {
-                        // User cleared/dismissed notification without paying
-                        val sharedPrefs = context.getSharedPreferences("user_profile_prefs", Context.MODE_PRIVATE)
-                        val snoozeHours = sharedPrefs.getInt("snooze_hours", 1)
-                        scheduleNextCheck(context, snoozeHours)
+                        ACTION_SNOOZE_ALERT -> {
+                            // User cleared/dismissed notification without paying
+                            val sharedPrefs = appContext.getSharedPreferences("user_profile_prefs", Context.MODE_PRIVATE)
+                            val snoozeHours = sharedPrefs.getInt("snooze_hours", 1)
+                            scheduleNextCheck(appContext, snoozeHours)
+                        }
                     }
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {
-                pendingResult.finish()
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -336,6 +344,7 @@ class CriticalAlertReceiver : BroadcastReceiver() {
                     subscriptionName = subscription.name,
                     amount = subscription.amount,
                     paymentDate = System.currentTimeMillis(),
+                    monthYear = currentMonthYear,
                     billingCycle = subscription.billingCycle,
                     paymentSource = subscription.paymentSource,
                     platform = subscription.platform,

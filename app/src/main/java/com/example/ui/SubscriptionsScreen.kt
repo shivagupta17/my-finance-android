@@ -29,8 +29,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.Subscription
 import com.example.data.model.SubscriptionPayment
+import com.example.ui.components.ScreenLayoutDefaults
 import com.example.viewmodel.TrackerViewModel
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -43,8 +45,8 @@ fun SubscriptionsScreen(
     viewModel: TrackerViewModel,
     modifier: Modifier = Modifier
 ) {
-    val subscriptions by viewModel.subscriptions.collectAsState()
-    val payments by viewModel.payments.collectAsState()
+    val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
+    val payments by viewModel.payments.collectAsStateWithLifecycle()
     
     var showAddEditDialog by remember { mutableStateOf(false) }
     var selectedSubForEdit by remember { mutableStateOf<Subscription?>(null) }
@@ -157,7 +159,7 @@ fun SubscriptionsScreen(
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 80.dp)
+                        contentPadding = PaddingValues(bottom = ScreenLayoutDefaults.ContentBottomPaddingWithFab)
                     ) {
                         items(items = subscriptions, key = { it.id }) { sub ->
                             SubscriptionRowItem(
@@ -230,7 +232,7 @@ fun SubscriptionsScreen(
                     LazyColumn(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(bottom = 80.dp)
+                        contentPadding = PaddingValues(bottom = ScreenLayoutDefaults.ContentBottomPaddingWithFab)
                     ) {
                         groupedSubPayments.forEach { (monthName, paymentsInMonth) ->
                             item(key = "header_$monthName") {
@@ -280,7 +282,10 @@ fun SubscriptionsScreen(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(24.dp)
+                    .padding(
+                        end = ScreenLayoutDefaults.FabEndPadding,
+                        bottom = ScreenLayoutDefaults.FabBottomPadding
+                    )
                     .testTag("add_subscription_fab"),
                 containerColor = MaterialTheme.colorScheme.secondary,
                 contentColor = MaterialTheme.colorScheme.onSecondary
@@ -294,7 +299,10 @@ fun SubscriptionsScreen(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(24.dp)
+                    .padding(
+                        end = ScreenLayoutDefaults.FabEndPadding,
+                        bottom = ScreenLayoutDefaults.FabBottomPadding
+                    )
                     .testTag("add_historical_subscription_payment_fab"),
                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer

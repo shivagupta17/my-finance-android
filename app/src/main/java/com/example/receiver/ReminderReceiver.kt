@@ -12,7 +12,9 @@ import com.example.MainActivity
 import com.example.data.db.AppDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,15 +33,32 @@ class ReminderReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        val appContext = context.applicationContext
         val pendingResult = goAsync()
 
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
+                withTimeoutOrNull(7_500L) {
+                    handleReminder(appContext, intent)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private suspend fun handleReminder(context: Context, intent: Intent) {
                 val itemType = intent.getStringExtra(EXTRA_ITEM_TYPE)
                 val itemId = intent.getIntExtra(EXTRA_ITEM_ID, intent.getIntExtra(EXTRA_ID, -1))
+                val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
                 val targetMonthYear = intent.getStringExtra(EXTRA_TARGET_MONTH_YEAR)
-                    ?: SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
-                val currentMonthYear = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
+                    ?: sdf.format(Date())
+                val currentMonthYear = sdf.format(Date())
 
                 val db = AppDatabase.getDatabase(context)
                 val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -50,7 +69,7 @@ class ReminderReceiver : BroadcastReceiver() {
                     if (bill == null || !bill.isActive) {
                         notificationManager?.cancel(intent.getIntExtra(EXTRA_ID, itemId * 2))
                         notificationManager?.cancel(10000 + itemId)
-                        return@launch
+                        return
                     }
 
                     // Check paid status in bill entity
@@ -64,8 +83,8 @@ class ReminderReceiver : BroadcastReceiver() {
                     val hasMatchingPayment = billPayments.any { payment ->
                         payment.monthYear == targetMonthYear ||
                         payment.monthYear == currentMonthYear ||
-                        SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(payment.paymentDate)) == currentMonthYear ||
-                        SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(payment.paymentDate)) == targetMonthYear ||
+                        sdf.format(Date(payment.paymentDate)) == currentMonthYear ||
+                        sdf.format(Date(payment.paymentDate)) == targetMonthYear ||
                         (System.currentTimeMillis() - payment.paymentDate) < (28L * 24 * 60 * 60 * 1000)
                     }
 
@@ -73,34 +92,31 @@ class ReminderReceiver : BroadcastReceiver() {
                         // Already paid or skipped: Cancel notifications and DO NOT alert
                         notificationManager?.cancel(intent.getIntExtra(EXTRA_ID, itemId * 2))
                         notificationManager?.cancel(10000 + itemId)
-                        return@launch
+                        return
                     }
                 } else if (itemType == "SUBSCRIPTION" && itemId != -1) {
                     val sub = db.subscriptionDao().getSubscriptionById(itemId)
                     if (sub == null || !sub.isActive || !sub.isAutoNotify) {
                         notificationManager?.cancel(intent.getIntExtra(EXTRA_ID, itemId * 2 + 1))
                         notificationManager?.cancel(20000 + itemId)
-                        return@launch
+                        return
                     }
 
                     val isPaidForTarget = sub.isPaidForMonthYear(targetMonthYear)
                     val isPaidForCurrent = sub.isPaidForMonthYear(currentMonthYear)
                     val subPayments = db.subscriptionPaymentDao().getAllPaymentsList().filter { it.subscriptionId == itemId }
                     val hasMatchingPayment = subPayments.any { payment ->
-                        val paymentMonthYear = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(payment.paymentDate))
+                        val paymentMonthYear = sdf.format(Date(payment.paymentDate))
                         paymentMonthYear == targetMonthYear ||
                         paymentMonthYear == currentMonthYear ||
                         (System.currentTimeMillis() - payment.paymentDate) < (28L * 24 * 60 * 60 * 1000)
                     }
-                    
-                    // If renewal date is pushed well into future (beyond today + customReminderDaysBefore)
-                    val isRenewalFarInFuture = sub.renewalDate > (System.currentTimeMillis() + 86400000L)
 
                     if (isPaidForTarget || isPaidForCurrent || hasMatchingPayment) {
                         // Already paid/renewed: Cancel notifications and DO NOT alert
                         notificationManager?.cancel(intent.getIntExtra(EXTRA_ID, itemId * 2 + 1))
                         notificationManager?.cancel(20000 + itemId)
-                        return@launch
+                        return
                     }
                 }
 
@@ -108,7 +124,7 @@ class ReminderReceiver : BroadcastReceiver() {
                 val message = intent.getStringExtra(EXTRA_MESSAGE) ?: "You have an upcoming payment due soon!"
                 val notificationId = intent.getIntExtra(EXTRA_ID, if (itemId != -1) (if (itemType == "BILL") itemId * 2 else itemId * 2 + 1) else System.currentTimeMillis().toInt())
 
-                if (notificationManager == null) return@launch
+                if (notificationManager == null) return
 
                 // Create Channel for Android 8.0+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -146,11 +162,5 @@ class ReminderReceiver : BroadcastReceiver() {
                     .build()
 
                 notificationManager.notify(notificationId, notification)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                pendingResult.finish()
-            }
-        }
     }
 }

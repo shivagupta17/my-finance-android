@@ -15,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -22,37 +23,39 @@ import java.util.Locale
 
 class AddExpenseWidgetProvider : AppWidgetProvider() {
 
-    private val providerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
         super.onUpdate(context, appWidgetManager, appWidgetIds)
-        updateAllWidgets(context, appWidgetManager, appWidgetIds)
+        updateAllWidgetsAsync(context, appWidgetManager, appWidgetIds)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == ACTION_UPDATE_EXPENSE_WIDGET || intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
+        if (intent.action == ACTION_UPDATE_EXPENSE_WIDGET) {
             val appWidgetManager = AppWidgetManager.getInstance(context)
             val componentName = ComponentName(context, AddExpenseWidgetProvider::class.java)
             val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
             if (appWidgetIds != null && appWidgetIds.isNotEmpty()) {
-                updateAllWidgets(context, appWidgetManager, appWidgetIds)
+                updateAllWidgetsAsync(context, appWidgetManager, appWidgetIds)
             }
+            return
         }
+        super.onReceive(context, intent)
     }
 
-    private fun updateAllWidgets(
+    private fun updateAllWidgetsAsync(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        providerScope.launch {
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
-                val db = AppDatabase.getDatabase(context)
+                withTimeoutOrNull(7_000L) {
+                val db = AppDatabase.getDatabase(appContext)
                 val allExpenses = db.expenseDao().getAllExpensesList()
 
                 // Calculate today's start and end timestamps
@@ -174,8 +177,14 @@ class AddExpenseWidgetProvider : AppWidgetProvider() {
 
                     appWidgetManager.updateAppWidget(widgetId, views)
                 }
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
+            } finally {
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {
+                }
             }
         }
     }

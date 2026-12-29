@@ -15,13 +15,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class GlanceBillWidgetProvider : AppWidgetProvider() {
-
-    private val providerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     override fun onUpdate(
         context: Context,
@@ -29,29 +28,33 @@ class GlanceBillWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray
     ) {
         super.onUpdate(context, appWidgetManager, appWidgetIds)
-        updateAllWidgets(context, appWidgetManager, appWidgetIds)
+        updateAllWidgetsAsync(context, appWidgetManager, appWidgetIds)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        if (intent.action == ACTION_UPDATE_WIDGET || intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
+        if (intent.action == ACTION_UPDATE_WIDGET) {
             val appWidgetManager = AppWidgetManager.getInstance(context)
             val componentName = ComponentName(context, GlanceBillWidgetProvider::class.java)
             val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
             if (appWidgetIds != null && appWidgetIds.isNotEmpty()) {
-                updateAllWidgets(context, appWidgetManager, appWidgetIds)
+                updateAllWidgetsAsync(context, appWidgetManager, appWidgetIds)
             }
+            return
         }
+        super.onReceive(context, intent)
     }
 
-    private fun updateAllWidgets(
+    private fun updateAllWidgetsAsync(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        providerScope.launch {
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             try {
-                val db = AppDatabase.getDatabase(context)
+                withTimeoutOrNull(7_000L) {
+                val db = AppDatabase.getDatabase(appContext)
                 val sdfMonthYear = SimpleDateFormat("yyyy-MM", Locale.getDefault())
                 val currentMonthYear = sdfMonthYear.format(Date())
                 val currentMonthName = SimpleDateFormat("MMMM", Locale.getDefault()).format(Date()).uppercase()
@@ -153,8 +156,14 @@ class GlanceBillWidgetProvider : AppWidgetProvider() {
 
                     appWidgetManager.updateAppWidget(widgetId, views)
                 }
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
+            } finally {
+                try {
+                    pendingResult.finish()
+                } catch (_: Exception) {
+                }
             }
         }
     }

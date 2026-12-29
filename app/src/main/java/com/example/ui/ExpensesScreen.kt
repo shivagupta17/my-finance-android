@@ -29,7 +29,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.Expense
+import com.example.ui.components.StandardScreenShell
 import com.example.viewmodel.TrackerViewModel
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -84,8 +86,8 @@ fun ExpensesScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val allExpenses by viewModel.expenses.collectAsState()
-    val selectedMonthYear by viewModel.selectedMonthYear.collectAsState()
+    val allExpenses by viewModel.expenses.collectAsStateWithLifecycle()
+    val selectedMonthYear by viewModel.selectedMonthYear.collectAsStateWithLifecycle()
 
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategoryFilter by remember { mutableStateOf("All") }
@@ -125,28 +127,27 @@ fun ExpensesScreen(
             ?.key
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
+    StandardScreenShell(
+        modifier = modifier,
         floatingActionButton = {
-            ExtendedFloatingActionButton(
+            FloatingActionButton(
                 onClick = {
                     expenseToEdit = null
                     showAddEditDialog = true
                 },
-                icon = { Icon(Icons.Default.Add, contentDescription = "Add Expense") },
-                text = { Text("Add Expense") },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.testTag("add_expense_fab")
-            )
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "Add Expense")
+            }
         }
-    ) { paddingValues ->
+    ) { contentPadding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(paddingValues)
                 .testTag("expenses_screen"),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = contentPadding,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             // Header Row with Title and Month Selector
@@ -244,56 +245,91 @@ fun ExpensesScreen(
                 }
             }
 
-            // Search Bar
+            // Compact Search Bar & Category Filter Chips
             item {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("expense_search_field"),
-                    placeholder = { Text("Search by title, category, or note...") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = "Search icon"
-                        )
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { searchQuery = "" }) {
-                                Icon(Icons.Default.Clear, contentDescription = "Clear search")
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp)
-                )
-            }
-
-            // Category Filter Chips Row
-            item {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    item {
-                        FilterChip(
-                            selected = selectedCategoryFilter == "All",
-                            onClick = { selectedCategoryFilter = "All" },
-                            label = { Text("All (${monthExpenses.size})") },
-                            modifier = Modifier.testTag("expense_filter_All")
-                        )
-                    }
-                    items(EXPENSE_CATEGORIES) { cat ->
-                        val count = monthExpenses.count { it.category.equals(cat, ignoreCase = true) }
-                        if (count > 0 || selectedCategoryFilter == cat) {
-                            FilterChip(
-                                selected = selectedCategoryFilter == cat,
-                                onClick = { selectedCategoryFilter = cat },
-                                label = { Text("$cat ($count)") },
-                                modifier = Modifier.testTag("expense_filter_$cat")
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp, max = 50.dp)
+                            .testTag("expense_search_field"),
+                        placeholder = {
+                            Text(
+                                "Search title, category, or note...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                             )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "Search icon",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Clear,
+                                        contentDescription = "Clear search",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            focusedBorderColor = MaterialTheme.colorScheme.primary
+                        )
+                    )
+
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        item {
+                            FilterChip(
+                                selected = selectedCategoryFilter == "All",
+                                onClick = { selectedCategoryFilter = "All" },
+                                label = {
+                                    Text(
+                                        "All (${monthExpenses.size})",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier.testTag("expense_filter_All")
+                            )
+                        }
+                        items(EXPENSE_CATEGORIES) { cat ->
+                            val count = monthExpenses.count { it.category.equals(cat, ignoreCase = true) }
+                            if (count > 0 || selectedCategoryFilter == cat) {
+                                FilterChip(
+                                    selected = selectedCategoryFilter == cat,
+                                    onClick = { selectedCategoryFilter = cat },
+                                    label = {
+                                        Text(
+                                            "$cat ($count)",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("expense_filter_$cat")
+                                )
+                            }
                         }
                     }
                 }
@@ -408,11 +444,6 @@ fun ExpensesScreen(
                         }
                     )
                 }
-            }
-
-            // Bottom spacer so FAB doesn't obscure the last card
-            item {
-                Spacer(modifier = Modifier.height(72.dp))
             }
         }
     }

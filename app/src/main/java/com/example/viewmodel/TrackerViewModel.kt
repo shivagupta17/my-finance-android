@@ -11,10 +11,14 @@ import com.example.data.model.Subscription
 import com.example.data.model.SubscriptionPayment
 import com.example.data.model.BillPayment
 import com.example.data.model.Expense
+import com.example.data.model.DetectedTransaction
+import com.example.data.repository.BackupSnapshot
 import com.example.data.repository.TrackerRepository
 import com.example.receiver.ReminderScheduler
 import com.example.widget.AddExpenseWidgetProvider
 import com.example.widget.GlanceBillWidgetProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.json.JSONArray
@@ -22,9 +26,12 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -88,20 +95,25 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             database.subscriptionDao(),
             database.subscriptionPaymentDao(),
             database.billPaymentDao(),
-            database.expenseDao()
+            database.expenseDao(),
+            database.detectedTransactionDao(),
+            database
         )
 
-        // Automatically update the home screen widget whenever database content changes
-        viewModelScope.launch {
+        // Automatically update home screen widgets with debouncing to prevent broadcast storms
+        @OptIn(FlowPreview::class)
+        viewModelScope.launch(Dispatchers.IO) {
             combine(
                 repository.allBills,
                 repository.allSubscriptions,
                 repository.allBillPayments,
                 repository.allExpenses
-            ) { _, _, _, _ -> }
+            ) { _, _, _, _ -> Unit }
+                .debounce(800L)
                 .collect {
                     try {
-                        com.example.widget.GlanceBillWidgetProvider.triggerUpdate(application)
+                        GlanceBillWidgetProvider.triggerUpdate(application)
+                        AddExpenseWidgetProvider.triggerUpdate(application)
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
@@ -145,6 +157,20 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             initialValue = emptyList()
         )
 
+    val pendingDetectedTransactions: StateFlow<List<DetectedTransaction>> = repository.pendingDetectedTransactions
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    val allDetectedTransactions: StateFlow<List<DetectedTransaction>> = repository.allDetectedTransactions
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
     // Combined Flow for upcoming/overdue payments in selectedMonthYear
     val upcomingPayments: StateFlow<List<UpcomingPaymentItem>> = combine(
         bills,
@@ -153,8 +179,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         selectedMonthYear
     ) { billList, subList, paymentList, monthYear ->
         val items = mutableListOf<UpcomingPaymentItem>()
-        val currentMonthYear = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
-        
+
         // Map Bills (only unpaid and due in the selected month, not skipped)
         billList.forEach { bill ->
             if (bill.isDueInMonthYear(monthYear) && !bill.isPaidForMonthYear(monthYear) && !bill.isSkippedForMonthYear(monthYear)) {
@@ -174,36 +199,36 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
-        
-        // Map Subscriptions (only those that are due/renewing in the selected month, and not yet paid for this cycle)
+
+        // Pre-index paid subscription IDs for selected monthYear (avoids O(S*P) SimpleDateFormat calls)
         val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
+        val paidSubIdsThisMonth = paymentList
+            .filter { sdf.format(Date(it.paymentDate)) == monthYear }
+            .mapTo(HashSet()) { it.subscriptionId }
+
+        // Map Subscriptions (only those that are due/renewing in the selected month, and not yet paid for this cycle)
         subList.forEach { sub ->
-            if (sub.isActive && sub.isDueInMonthYear(monthYear)) {
-                val isPaid = paymentList.any { pay ->
-                    pay.subscriptionId == sub.id && sdf.format(Date(pay.paymentDate)) == monthYear
-                }
-                if (!isPaid) {
-                    val days = sub.daysRemainingForMonthYear(monthYear)
-                    items.add(
-                        UpcomingPaymentItem(
-                            id = sub.id,
-                            name = sub.name,
-                            amount = sub.amount,
-                            daysRemaining = days,
-                            isOverdue = days < 0,
-                            itemType = "SUBS_RENEWAL",
-                            extraInfo = sub.paymentSource,
-                            parentItem = sub,
-                            isSkipped = false
-                        )
+            if (sub.isActive && sub.isDueInMonthYear(monthYear) && !paidSubIdsThisMonth.contains(sub.id)) {
+                val days = sub.daysRemainingForMonthYear(monthYear)
+                items.add(
+                    UpcomingPaymentItem(
+                        id = sub.id,
+                        name = sub.name,
+                        amount = sub.amount,
+                        daysRemaining = days,
+                        isOverdue = days < 0,
+                        itemType = "SUBS_RENEWAL",
+                        extraInfo = sub.paymentSource,
+                        parentItem = sub,
+                        isSkipped = false
                     )
-                }
+                )
             }
         }
-        
+
         // Sort: overdue first, then soonest remaining due days
         items.sortedWith(compareBy<UpcomingPaymentItem> { if (it.isOverdue) -1000 + it.daysRemaining else it.daysRemaining })
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -211,20 +236,21 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
 
     // Combined Flow for completed payments in selectedMonthYear
     val completedPayments: StateFlow<List<UpcomingPaymentItem>> = combine(
-        bills, 
+        bills,
         subscriptions,
         payments,
         billPayments,
         selectedMonthYear
     ) { billList, subList, paymentList, billPaymentList, monthYear ->
         val items = mutableListOf<UpcomingPaymentItem>()
-        
+        val billPaymentsByBillId = billPaymentList
+            .filter { it.monthYear == monthYear }
+            .associateBy { it.billId }
+
         // Map Paid and Skipped Bills
         billList.forEach { bill ->
             if (bill.isPaidForMonthYear(monthYear)) {
-                val actualPayment = billPaymentList.find { bp ->
-                    bp.billId == bill.id && bp.monthYear == monthYear
-                }
+                val actualPayment = billPaymentsByBillId[bill.id]
                 val finalAmount = actualPayment?.amount ?: bill.amount
                 items.add(
                     UpcomingPaymentItem(
@@ -255,13 +281,15 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
-        
-        // Map Renewed Subscriptions
+
+        // Map Renewed Subscriptions using pre-indexed lookup
         val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
+        val subPaymentsBySubId = paymentList
+            .filter { sdf.format(Date(it.paymentDate)) == monthYear }
+            .associateBy { it.subscriptionId }
+
         subList.forEach { sub ->
-            val correspondingPayment = paymentList.find { pay ->
-                pay.subscriptionId == sub.id && sdf.format(Date(pay.paymentDate)) == monthYear
-            }
+            val correspondingPayment = subPaymentsBySubId[sub.id]
             if (correspondingPayment != null) {
                 items.add(
                     UpcomingPaymentItem(
@@ -278,9 +306,9 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 )
             }
         }
-        
+
         items.sortedBy { it.name }
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = emptyList()
@@ -292,19 +320,19 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         billPayments,
         selectedMonthYear
     ) { billList, billPaymentList, monthYear ->
-        billList.filter { it.isActive && (it.isDueInMonthYear(monthYear) || it.isPaidForMonthYear(monthYear)) }.map { bill ->
+        val billPaymentsByBillId = billPaymentList
+            .filter { it.monthYear == monthYear }
+            .associateBy { it.billId }
+        billList.filter { it.isActive && (it.isDueInMonthYear(monthYear) || it.isPaidForMonthYear(monthYear)) }.sumOf { bill ->
             if (bill.isPaidForMonthYear(monthYear)) {
-                val actualPayment = billPaymentList.find { bp ->
-                    bp.billId == bill.id && bp.monthYear == monthYear
-                }
-                actualPayment?.amount ?: bill.amount
+                billPaymentsByBillId[bill.id]?.amount ?: bill.amount
             } else if (bill.isSkippedForMonthYear(monthYear)) {
                 0.0
             } else {
                 bill.amount
             }
-        }.sum()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+        }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     val monthlySubscriptionsTotal: StateFlow<Double> = combine(
         subscriptions,
@@ -312,64 +340,65 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         selectedMonthYear
     ) { subList, paymentList, monthYear ->
         val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
+        val paidSubIdsThisMonth = paymentList
+            .filter { sdf.format(Date(it.paymentDate)) == monthYear }
+            .mapTo(HashSet()) { it.subscriptionId }
         subList.filter { sub ->
-            sub.isActive && (sub.isDueInMonthYear(monthYear) || paymentList.any { pay ->
-                pay.subscriptionId == sub.id && sdf.format(Date(pay.paymentDate)) == monthYear
-            })
-        }.map {
+            sub.isActive && (sub.isDueInMonthYear(monthYear) || paidSubIdsThisMonth.contains(sub.id))
+        }.sumOf {
             when (it.billingCycle) {
                 "Yearly" -> it.amount / 12.0
                 "Quarterly" -> it.amount / 3.0
                 else -> it.amount
             }
-        }.sum()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+        }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     val outstandingBillsTotal: StateFlow<Double> = combine(bills, selectedMonthYear) { billList, monthYear ->
-        billList.filter { it.isActive && (it.isDueInMonthYear(monthYear) || it.isPaidForMonthYear(monthYear)) && !it.isPaidForMonthYear(monthYear) && !it.isSkippedForMonthYear(monthYear) }.map { it.amount }.sum()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
+        billList.filter { it.isActive && (it.isDueInMonthYear(monthYear) || it.isPaidForMonthYear(monthYear)) && !it.isPaidForMonthYear(monthYear) && !it.isSkippedForMonthYear(monthYear) }.sumOf { it.amount }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0.0)
 
     // Grouping stats
     val subscriptionsBySource: StateFlow<Map<String, Double>> = subscriptions.map { subList ->
         subList.filter { it.isActive }
             .groupBy { it.paymentSource.ifBlank { "Unspecified Source" } }
             .mapValues { entry ->
-                entry.value.map {
+                entry.value.sumOf {
                     when (it.billingCycle) {
                         "Yearly" -> it.amount / 12.0
                         "Quarterly" -> it.amount / 3.0
                         else -> it.amount
                     }
-                }.sum()
+                }
             }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val subscriptionsByPlatform: StateFlow<Map<String, Double>> = subscriptions.map { subList ->
         subList.filter { it.isActive }
             .groupBy { it.platform.ifBlank { "Direct" } }
             .mapValues { entry ->
-                entry.value.map {
+                entry.value.sumOf {
                     when (it.billingCycle) {
                         "Yearly" -> it.amount / 12.0
                         "Quarterly" -> it.amount / 3.0
                         else -> it.amount
                     }
-                }.sum()
+                }
             }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val billsByMockCategory: StateFlow<Map<String, Double>> = bills.map { billList ->
         billList.filter { it.isActive }
             .groupBy { it.category }
             .mapValues { entry ->
-                entry.value.map { it.amount }.sum()
+                entry.value.sumOf { it.amount }
             }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
 
     // BILL EVENTS
     fun addBill(name: String, amount: Double, category: String, dueDay: Int, reminderDays: Int, notes: String, billingCycle: String = "Monthly", startMonthYear: String = "", isVariable: Boolean = false, status: String = "Active") {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val actualStart = startMonthYear.ifBlank { _selectedMonthYear.value }
             val bill = Bill(
                 name = name,
@@ -393,7 +422,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setBillStatus(bill: Bill, newStatus: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val updatedBill = bill.copy(status = newStatus)
             repository.updateBill(updatedBill)
             ReminderScheduler.cancelBillReminder(context, bill)
@@ -404,7 +433,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateBill(bill: Bill) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.updateBill(bill)
             // Reschedule alarm
             ReminderScheduler.cancelBillReminder(context, bill)
@@ -413,14 +442,14 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteBill(bill: Bill) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.deleteBill(bill)
             ReminderScheduler.cancelBillReminder(context, bill)
         }
     }
 
     fun toggleBillPaid(bill: Bill, monthYear: String, customAmount: Double? = null) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val isCurrentlyPaid = bill.isPaidForMonthYear(monthYear)
             
             val updatedPaidMonths = if (isCurrentlyPaid) {
@@ -474,8 +503,57 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun markBillPaid(bill: Bill, monthYear: String, customAmount: Double? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dbBill = repository.getBillById(bill.id) ?: bill
+            val isCurrentlyPaid = dbBill.isPaidForMonthYear(monthYear)
+            val finalAmount = customAmount ?: dbBill.amount
+
+            if (!isCurrentlyPaid) {
+                val updatedPaidMonths = if (dbBill.paidMonths.isEmpty()) monthYear else "${dbBill.paidMonths},$monthYear"
+                val skippedList = dbBill.skippedMonths.split(",").toMutableList()
+                skippedList.remove(monthYear)
+                val updatedSkippedMonths = skippedList.filter { it.isNotEmpty() }.joinToString(",")
+
+                val updatedBill = dbBill.copy(
+                    paidMonths = updatedPaidMonths,
+                    skippedMonths = updatedSkippedMonths
+                )
+                repository.updateBill(updatedBill)
+
+                val payment = BillPayment(
+                    billId = dbBill.id,
+                    billName = dbBill.name,
+                    amount = finalAmount,
+                    paymentDate = System.currentTimeMillis(),
+                    monthYear = monthYear,
+                    category = dbBill.category
+                )
+                repository.insertBillPayment(payment)
+
+                ReminderScheduler.cancelBillReminder(context, updatedBill)
+                ReminderScheduler.scheduleBillReminder(context, updatedBill)
+            } else if (customAmount != null) {
+                repository.deleteBillPaymentByBillIdAndMonth(dbBill.id, monthYear)
+                val payment = BillPayment(
+                    billId = dbBill.id,
+                    billName = dbBill.name,
+                    amount = finalAmount,
+                    paymentDate = System.currentTimeMillis(),
+                    monthYear = monthYear,
+                    category = dbBill.category
+                )
+                repository.insertBillPayment(payment)
+            }
+
+            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            notificationManager?.cancel(dbBill.id * 2)
+            notificationManager?.cancel(10000 + dbBill.id)
+        }
+    }
+
     fun toggleBillSkipped(bill: Bill, monthYear: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val isCurrentlySkipped = bill.isSkippedForMonthYear(monthYear)
             
             val updatedSkippedMonths = if (isCurrentlySkipped) {
@@ -522,7 +600,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         notes: String,
         status: String = "Active"
     ) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val subscription = Subscription(
                 name = name,
                 amount = amount,
@@ -546,7 +624,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateSubscription(subscription: Subscription) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.updateSubscription(subscription)
             ReminderScheduler.cancelSubscriptionReminder(context, subscription)
             if (subscription.isActive && subscription.isAutoNotify) {
@@ -556,41 +634,46 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteSubscription(subscription: Subscription) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.deleteSubscription(subscription)
             ReminderScheduler.cancelSubscriptionReminder(context, subscription)
         }
     }
 
-    fun renewSubscription(subscription: Subscription, selectedMonthYear: String) {
-        viewModelScope.launch {
-            val currentMonthYear = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
-            val dueMonthYear = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(subscription.renewalDate))
-            
+    fun renewSubscription(subscription: Subscription, selectedMonthYear: String, customAmount: Double? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dbSub = repository.getSubscriptionById(subscription.id) ?: subscription
+            val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
+            val currentMonthYear = sdf.format(Date())
+            val dueMonthYear = sdf.format(Date(dbSub.renewalDate))
+
             val paymentTimeMillis = if (dueMonthYear == currentMonthYear) {
                 System.currentTimeMillis()
             } else {
                 // If paying a past-due or different-due cycle, base the payment timestamp on the sub's renewal due date
-                subscription.renewalDate
+                dbSub.renewalDate
             }
+            val paymentMonthYear = sdf.format(Date(paymentTimeMillis))
+            val finalAmount = customAmount ?: dbSub.amount
 
-            val nextRenewal = subscription.getNextRenewalDate()
-            val updatedSub = subscription.copy(renewalDate = nextRenewal)
+            val nextRenewal = dbSub.getNextRenewalDate()
+            val updatedSub = dbSub.copy(renewalDate = nextRenewal)
             repository.updateSubscription(updatedSub)
-            
-            // Record this payment in the history!
+
+            // Record this payment in the history with explicit monthYear
             val payment = SubscriptionPayment(
-                subscriptionId = subscription.id,
-                subscriptionName = subscription.name,
-                amount = subscription.amount,
+                subscriptionId = dbSub.id,
+                subscriptionName = dbSub.name,
+                amount = finalAmount,
                 paymentDate = paymentTimeMillis,
-                billingCycle = subscription.billingCycle,
-                paymentSource = subscription.paymentSource,
-                platform = subscription.platform,
-                category = subscription.category
+                monthYear = paymentMonthYear,
+                billingCycle = dbSub.billingCycle,
+                paymentSource = dbSub.paymentSource,
+                platform = dbSub.platform,
+                category = dbSub.category
             )
             repository.insertPayment(payment)
-            
+
             // Cancel old reminder, schedule for the next interval
             ReminderScheduler.cancelSubscriptionReminder(context, updatedSub)
             if (updatedSub.isActive && updatedSub.isAutoNotify) {
@@ -598,14 +681,14 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             }
 
             // Dismiss any existing notification for this subscription
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
-            notificationManager?.cancel(subscription.id * 2 + 1)
-            notificationManager?.cancel(20000 + subscription.id)
+            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            notificationManager?.cancel(dbSub.id * 2 + 1)
+            notificationManager?.cancel(20000 + dbSub.id)
         }
     }
 
     fun toggleSubscriptionActive(subscription: Subscription) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val nextActive = !subscription.isActive
             val nextStatus = if (nextActive) "Active" else "Paused"
             val updatedSub = subscription.copy(isActive = nextActive, status = nextStatus)
@@ -622,7 +705,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateSubscriptionStatus(subscription: Subscription, status: String) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val nextActive = (status == "Active")
             val updatedSub = subscription.copy(status = status, isActive = nextActive)
             repository.updateSubscription(updatedSub)
@@ -638,7 +721,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deletePayment(payment: SubscriptionPayment) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.deletePaymentById(payment.id)
             
             // Roll back subscription renewal date if applicable
@@ -671,7 +754,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteBillPayment(payment: BillPayment) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.deleteBillPaymentById(payment.id)
             // Unmark it in parent Bill
             val bill = repository.getBillById(payment.billId)
@@ -685,7 +768,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun addHistoricalBillPayment(bill: Bill, monthYear: String, amount: Double, paymentDate: Long, overwrite: Boolean = false) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val dbBill = repository.getBillById(bill.id) ?: bill
             
             if (overwrite) {
@@ -725,7 +808,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun addHistoricalSubscriptionPayment(subscription: Subscription, monthYear: String, amount: Double, paymentDate: Long, overwrite: Boolean = false) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val dbSub = repository.getSubscriptionById(subscription.id) ?: subscription
             
             if (overwrite) {
@@ -779,7 +862,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         category: String,
         notes: String = ""
     ) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val sdfMY = SimpleDateFormat("yyyy-MM", Locale.getDefault())
             val monthYear = sdfMY.format(Date(date))
             val expense = Expense(
@@ -797,7 +880,7 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateExpense(expense: Expense) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             val sdfMY = SimpleDateFormat("yyyy-MM", Locale.getDefault())
             val updated = expense.copy(
                 title = expense.title.trim(),
@@ -812,20 +895,21 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun deleteExpense(expense: Expense) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.deleteExpense(expense)
             AddExpenseWidgetProvider.triggerUpdate(context)
             GlanceBillWidgetProvider.triggerUpdate(context)
         }
     }
 
-    fun exportDataToJson(): String {
+    suspend fun exportDataToJson(): String = withContext(Dispatchers.IO) {
+        val snapshot = repository.getBackupSnapshot()
         val backupObj = JSONObject()
-        backupObj.put("version", 1)
-        
+        backupObj.put("version", 2)
+
         // Bills
         val billsArray = JSONArray()
-        bills.value.forEach { bill ->
+        snapshot.bills.forEach { bill ->
             val obj = JSONObject().apply {
                 put("id", bill.id)
                 put("name", bill.name)
@@ -834,18 +918,20 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
                 put("dueDay", bill.dueDay)
                 put("customReminderDaysBefore", bill.customReminderDaysBefore)
                 put("paidMonths", bill.paidMonths)
+                put("skippedMonths", bill.skippedMonths)
                 put("notes", bill.notes)
                 put("billingCycle", bill.billingCycle)
                 put("startMonthYear", bill.startMonthYear)
                 put("isVariable", bill.isVariable)
+                put("status", bill.status)
             }
             billsArray.put(obj)
         }
         backupObj.put("bills", billsArray)
-        
+
         // Subscriptions
         val subsArray = JSONArray()
-        subscriptions.value.forEach { sub ->
+        snapshot.subscriptions.forEach { sub ->
             val obj = JSONObject().apply {
                 put("id", sub.id)
                 put("name", sub.name)
@@ -864,10 +950,10 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             subsArray.put(obj)
         }
         backupObj.put("subscriptions", subsArray)
-        
+
         // Bill Payments
         val billPaymentsArray = JSONArray()
-        billPayments.value.forEach { bp ->
+        snapshot.billPayments.forEach { bp ->
             val obj = JSONObject().apply {
                 put("id", bp.id)
                 put("billId", bp.billId)
@@ -880,16 +966,17 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             billPaymentsArray.put(obj)
         }
         backupObj.put("billPayments", billPaymentsArray)
-        
+
         // Subscription Payments
         val subPaymentsArray = JSONArray()
-        payments.value.forEach { sp ->
+        snapshot.subscriptionPayments.forEach { sp ->
             val obj = JSONObject().apply {
                 put("id", sp.id)
                 put("subscriptionId", sp.subscriptionId)
                 put("subscriptionName", sp.subscriptionName)
                 put("amount", sp.amount)
                 put("paymentDate", sp.paymentDate)
+                put("monthYear", sp.monthYear)
                 put("billingCycle", sp.billingCycle)
                 put("paymentSource", sp.paymentSource)
                 put("platform", sp.platform)
@@ -898,10 +985,10 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
             subPaymentsArray.put(obj)
         }
         backupObj.put("subscriptionPayments", subPaymentsArray)
-        
+
         // Expenses
         val expensesArray = JSONArray()
-        expenses.value.forEach { exp ->
+        snapshot.expenses.forEach { exp ->
             val obj = JSONObject().apply {
                 put("id", exp.id)
                 put("title", exp.title)
@@ -915,150 +1002,211 @@ class TrackerViewModel(application: Application) : AndroidViewModel(application)
         }
         backupObj.put("expenses", expensesArray)
 
-        return backupObj.toString(4)
+        backupObj.toString(4)
     }
 
     fun importDataFromJson(jsonString: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             try {
                 val backupObj = JSONObject(jsonString)
                 if (!backupObj.has("version")) {
-                    onError("Invalid backup file: Missing version indicator.")
+                    withContext(Dispatchers.Main) {
+                        onError("Invalid backup file: Missing version indicator.")
+                    }
                     return@launch
                 }
-                
-                // First cancel all existing notifications
-                bills.value.forEach { bill ->
-                    ReminderScheduler.cancelBillReminder(context, bill)
-                }
-                subscriptions.value.forEach { sub ->
-                    ReminderScheduler.cancelSubscriptionReminder(context, sub)
-                }
-                
-                // Clear existing databases
-                repository.clearAllData()
-                
-                // Parse and insert Bills
+
+                val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
+                val defaultMonthYear = sdf.format(Date())
+
+                // 1. Parse and validate all records in memory BEFORE modifying existing database state
+                val parsedBills = mutableListOf<Bill>()
                 val billsArray = backupObj.optJSONArray("bills")
                 if (billsArray != null) {
                     for (i in 0 until billsArray.length()) {
                         val obj = billsArray.getJSONObject(i)
-                        val bill = Bill(
-                            id = obj.getInt("id"),
-                            name = obj.getString("name"),
-                            amount = obj.getDouble("amount"),
-                            category = obj.getString("category"),
-                            dueDay = obj.getInt("dueDay"),
-                            customReminderDaysBefore = obj.optInt("customReminderDaysBefore", 1),
-                            paidMonths = obj.optString("paidMonths", ""),
-                            notes = obj.optString("notes", ""),
-                            billingCycle = obj.optString("billingCycle", "Monthly"),
-                            startMonthYear = if (obj.has("startMonthYear")) obj.getString("startMonthYear") else SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date()),
-                            isVariable = obj.optBoolean("isVariable", false)
+                        parsedBills.add(
+                            Bill(
+                                id = obj.getInt("id"),
+                                name = obj.getString("name"),
+                                amount = obj.getDouble("amount"),
+                                category = obj.getString("category"),
+                                dueDay = obj.getInt("dueDay"),
+                                customReminderDaysBefore = obj.optInt("customReminderDaysBefore", 1),
+                                paidMonths = obj.optString("paidMonths", ""),
+                                skippedMonths = obj.optString("skippedMonths", ""),
+                                notes = obj.optString("notes", ""),
+                                billingCycle = obj.optString("billingCycle", "Monthly"),
+                                startMonthYear = obj.optString("startMonthYear", defaultMonthYear).ifBlank { defaultMonthYear },
+                                isVariable = obj.optBoolean("isVariable", false),
+                                status = obj.optString("status", "Active").ifBlank { "Active" }
+                            )
                         )
-                        repository.insertBill(bill)
-                        ReminderScheduler.scheduleBillReminder(context, bill)
                     }
                 }
-                
-                // Parse and insert Subscriptions
+
+                val parsedSubs = mutableListOf<Subscription>()
                 val subsArray = backupObj.optJSONArray("subscriptions")
                 if (subsArray != null) {
                     for (i in 0 until subsArray.length()) {
                         val obj = subsArray.getJSONObject(i)
-                        val sub = Subscription(
-                            id = obj.getInt("id"),
-                            name = obj.getString("name"),
-                            amount = obj.getDouble("amount"),
-                            billingCycle = obj.getString("billingCycle"),
-                            paymentSource = obj.getString("paymentSource"),
-                            platform = obj.getString("platform"),
-                            category = obj.getString("category"),
-                            renewalDate = obj.getLong("renewalDate"),
-                            isAutoNotify = obj.optBoolean("isAutoNotify", true),
-                            customReminderDaysBefore = obj.optInt("customReminderDaysBefore", 2),
-                            isActive = obj.optBoolean("isActive", true),
-                            notes = obj.optString("notes", ""),
-                            status = obj.optString("status", if (obj.optBoolean("isActive", true)) "Active" else "Paused")
+                        val isActive = obj.optBoolean("isActive", true)
+                        parsedSubs.add(
+                            Subscription(
+                                id = obj.getInt("id"),
+                                name = obj.getString("name"),
+                                amount = obj.getDouble("amount"),
+                                billingCycle = obj.getString("billingCycle"),
+                                paymentSource = obj.getString("paymentSource"),
+                                platform = obj.getString("platform"),
+                                category = obj.getString("category"),
+                                renewalDate = obj.getLong("renewalDate"),
+                                isAutoNotify = obj.optBoolean("isAutoNotify", true),
+                                customReminderDaysBefore = obj.optInt("customReminderDaysBefore", 2),
+                                isActive = isActive,
+                                notes = obj.optString("notes", ""),
+                                status = obj.optString("status", if (isActive) "Active" else "Paused")
+                            )
                         )
-                        repository.insertSubscription(sub)
-                        if (sub.isActive && sub.isAutoNotify) {
-                            ReminderScheduler.scheduleSubscriptionReminder(context, sub)
-                        }
                     }
                 }
-                
-                // Parse and insert Bill Payments
+
+                val parsedBillPayments = mutableListOf<BillPayment>()
                 val billPaymentsArray = backupObj.optJSONArray("billPayments")
                 if (billPaymentsArray != null) {
                     for (i in 0 until billPaymentsArray.length()) {
                         val obj = billPaymentsArray.getJSONObject(i)
-                        val bp = BillPayment(
-                            id = obj.getInt("id"),
-                            billId = obj.getInt("billId"),
-                            billName = obj.getString("billName"),
-                            amount = obj.getDouble("amount"),
-                            paymentDate = obj.getLong("paymentDate"),
-                            monthYear = obj.getString("monthYear"),
-                            category = obj.getString("category")
+                        parsedBillPayments.add(
+                            BillPayment(
+                                id = obj.getInt("id"),
+                                billId = obj.getInt("billId"),
+                                billName = obj.getString("billName"),
+                                amount = obj.getDouble("amount"),
+                                paymentDate = obj.getLong("paymentDate"),
+                                monthYear = obj.getString("monthYear"),
+                                category = obj.getString("category")
+                            )
                         )
-                        repository.insertBillPayment(bp)
                     }
                 }
-                
-                // Parse and insert Subscription Payments
+
+                val parsedSubPayments = mutableListOf<SubscriptionPayment>()
                 val subPaymentsArray = backupObj.optJSONArray("subscriptionPayments")
                 if (subPaymentsArray != null) {
                     for (i in 0 until subPaymentsArray.length()) {
                         val obj = subPaymentsArray.getJSONObject(i)
-                        val sp = SubscriptionPayment(
-                            id = obj.getInt("id"),
-                            subscriptionId = obj.getInt("subscriptionId"),
-                            subscriptionName = obj.getString("subscriptionName"),
-                            amount = obj.getDouble("amount"),
-                            paymentDate = obj.getLong("paymentDate"),
-                            billingCycle = obj.getString("billingCycle"),
-                            paymentSource = obj.getString("paymentSource"),
-                            platform = obj.getString("platform"),
-                            category = obj.getString("category")
+                        val paymentDate = obj.getLong("paymentDate")
+                        val fallbackMonthYear = sdf.format(Date(paymentDate))
+                        parsedSubPayments.add(
+                            SubscriptionPayment(
+                                id = obj.getInt("id"),
+                                subscriptionId = obj.getInt("subscriptionId"),
+                                subscriptionName = obj.getString("subscriptionName"),
+                                amount = obj.getDouble("amount"),
+                                paymentDate = paymentDate,
+                                monthYear = obj.optString("monthYear", fallbackMonthYear).ifBlank { fallbackMonthYear },
+                                billingCycle = obj.getString("billingCycle"),
+                                paymentSource = obj.getString("paymentSource"),
+                                platform = obj.getString("platform"),
+                                category = obj.getString("category")
+                            )
                         )
-                        repository.insertPayment(sp)
                     }
                 }
-                
-                // Parse and insert Expenses
+
+                val parsedExpenses = mutableListOf<Expense>()
                 val expensesArray = backupObj.optJSONArray("expenses")
                 if (expensesArray != null) {
                     for (i in 0 until expensesArray.length()) {
                         val obj = expensesArray.getJSONObject(i)
-                        val exp = Expense(
-                            id = obj.getInt("id"),
-                            title = obj.getString("title"),
-                            amount = obj.getDouble("amount"),
-                            date = obj.getLong("date"),
-                            monthYear = obj.getString("monthYear"),
-                            category = obj.getString("category"),
-                            notes = obj.optString("notes", "")
+                        parsedExpenses.add(
+                            Expense(
+                                id = obj.getInt("id"),
+                                title = obj.getString("title"),
+                                amount = obj.getDouble("amount"),
+                                date = obj.getLong("date"),
+                                monthYear = obj.getString("monthYear"),
+                                category = obj.getString("category"),
+                                notes = obj.optString("notes", "")
+                            )
                         )
-                        repository.insertExpense(exp)
                     }
                 }
 
-                onSuccess()
+                val newSnapshot = BackupSnapshot(
+                    bills = parsedBills,
+                    subscriptions = parsedSubs,
+                    billPayments = parsedBillPayments,
+                    subscriptionPayments = parsedSubPayments,
+                    expenses = parsedExpenses
+                )
+
+                // 2. Capture existing records to cancel stale alarms, then replace atomically in one transaction
+                val existingSnapshot = repository.getBackupSnapshot()
+                repository.replaceAllDataAtomic(newSnapshot)
+
+                // 3. Cancel old reminders and schedule reminders for newly restored items
+                existingSnapshot.bills.forEach { bill ->
+                    ReminderScheduler.cancelBillReminder(context, bill)
+                }
+                existingSnapshot.subscriptions.forEach { sub ->
+                    ReminderScheduler.cancelSubscriptionReminder(context, sub)
+                }
+                parsedBills.forEach { bill ->
+                    if (bill.isActive) {
+                        ReminderScheduler.scheduleBillReminder(context, bill)
+                    }
+                }
+                parsedSubs.forEach { sub ->
+                    if (sub.isActive && sub.isAutoNotify) {
+                        ReminderScheduler.scheduleSubscriptionReminder(context, sub)
+                    }
+                }
+
+                try {
+                    GlanceBillWidgetProvider.triggerUpdate(context)
+                    AddExpenseWidgetProvider.triggerUpdate(context)
+                } catch (_: Exception) {
+                }
+
+                withContext(Dispatchers.Main) {
+                    onSuccess()
+                }
             } catch (e: Exception) {
-                onError(e.localizedMessage ?: "Failed to parse JSON backup.")
+                withContext(Dispatchers.Main) {
+                    onError(e.localizedMessage ?: "Failed to parse JSON backup.")
+                }
             }
         }
     }
 
+    fun dismissDetectedTransaction(id: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateDetectedTransactionStatus(id, "DISMISSED")
+        }
+    }
+
+    fun deleteDetectedTransaction(id: Int) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.deleteDetectedTransactionById(id)
+        }
+    }
+
+    fun confirmDetectedTransaction(transaction: DetectedTransaction) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.updateDetectedTransactionStatus(transaction.id, "PROCESSED")
+        }
+    }
+
     fun clearAllData() {
-        viewModelScope.launch {
-            // Cancel reminders for current bills
-            bills.value.forEach { bill ->
+        viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = repository.getBackupSnapshot()
+            // Cancel reminders for all stored bills
+            snapshot.bills.forEach { bill ->
                 ReminderScheduler.cancelBillReminder(context, bill)
             }
-            // Cancel reminders for current subscriptions
-            subscriptions.value.forEach { sub ->
+            // Cancel reminders for all stored subscriptions
+            snapshot.subscriptions.forEach { sub ->
                 ReminderScheduler.cancelSubscriptionReminder(context, sub)
             }
             // Delete all tables from database

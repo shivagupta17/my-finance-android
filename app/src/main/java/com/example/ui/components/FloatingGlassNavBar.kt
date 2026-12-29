@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.ObsidianTokens
@@ -59,12 +60,13 @@ val ObsidianNavDestinations = listOf(
 fun FloatingGlassNavBar(
     currentTab: String,
     onTabSelected: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    bottomInset: Dp = LocalScreenBottomPadding.current.systemBottomPadding
 ) {
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.navigationBars)
+            .padding(bottom = bottomInset)
             .padding(horizontal = 16.dp, vertical = 10.dp)
             .testTag("bottom_nav_bar"),
         contentAlignment = Alignment.Center
@@ -81,6 +83,11 @@ fun FloatingGlassNavBar(
                 )
                 .clip(RoundedCornerShape(100.dp))
                 .background(ObsidianTokens.NavSurface)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {} // Intercept touch events on the bar surface to prevent touch-through
+                )
                 .specularBorder(
                     shape = RoundedCornerShape(100.dp),
                     borderWidth = 1.dp,

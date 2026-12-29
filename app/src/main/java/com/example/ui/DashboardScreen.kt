@@ -28,10 +28,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.viewmodel.TrackerViewModel
 import com.example.viewmodel.UpcomingPaymentItem
 import com.example.ui.components.ObsidianSpendHero
 import com.example.ui.components.TactileBillItem
+import com.example.ui.components.ScreenLayoutDefaults
+import com.example.ui.components.ReviewTransactionBottomSheet
 import com.example.ui.theme.ObsidianTokens
 import com.example.ui.theme.bounceClick
 import com.example.ui.theme.specularBorder
@@ -50,12 +53,12 @@ fun HomeScreen(
     onNavigateToDashboard: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val upcomingPayments by viewModel.upcomingPayments.collectAsState()
-    val completedPayments by viewModel.completedPayments.collectAsState()
-    val selectedMonthYear by viewModel.selectedMonthYear.collectAsState()
-    val billPayments by viewModel.billPayments.collectAsState()
-    val subPayments by viewModel.payments.collectAsState()
-    val expenses by viewModel.expenses.collectAsState()
+    val upcomingPayments by viewModel.upcomingPayments.collectAsStateWithLifecycle()
+    val completedPayments by viewModel.completedPayments.collectAsStateWithLifecycle()
+    val selectedMonthYear by viewModel.selectedMonthYear.collectAsStateWithLifecycle()
+    val billPayments by viewModel.billPayments.collectAsStateWithLifecycle()
+    val subPayments by viewModel.payments.collectAsStateWithLifecycle()
+    val expenses by viewModel.expenses.collectAsStateWithLifecycle()
     
     val totalSpentBill = remember(billPayments, selectedMonthYear) {
         billPayments.filter { it.monthYear == selectedMonthYear }.sumOf { it.amount }
@@ -77,13 +80,20 @@ fun HomeScreen(
 
     var dashboardListTab by remember { mutableStateOf("Pending") } // "Pending", "Paid"
     var billToPayInput by remember { mutableStateOf<com.example.data.model.Bill?>(null) }
+    val pendingTransactions by viewModel.pendingDetectedTransactions.collectAsStateWithLifecycle()
+    var transactionToReview by remember { mutableStateOf<com.example.data.model.DetectedTransaction?>(null) }
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("dashboard_screen"),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(
+                start = ScreenLayoutDefaults.HorizontalPadding,
+                end = ScreenLayoutDefaults.HorizontalPadding,
+                top = ScreenLayoutDefaults.TopPadding,
+                bottom = ScreenLayoutDefaults.ContentBottomPaddingNoFab
+            ),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
         // Welcome and Header
@@ -113,6 +123,16 @@ fun HomeScreen(
                 }
                 
                 MonthSelector(viewModel = viewModel)
+            }
+        }
+
+        // SMART SMS DETECTED TRANSACTIONS BANNER
+        if (pendingTransactions.isNotEmpty()) {
+            item {
+                UnreviewedTransactionsBanner(
+                    transactions = pendingTransactions,
+                    onClick = { transactionToReview = pendingTransactions.first() }
+                )
             }
         }
 
@@ -277,7 +297,133 @@ fun HomeScreen(
             }
         )
     }
+
+    if (transactionToReview != null) {
+        ReviewTransactionBottomSheet(
+            transaction = transactionToReview!!,
+            viewModel = viewModel,
+            onDismiss = { transactionToReview = null }
+        )
+    }
 }
+}
+
+@Composable
+fun UnreviewedTransactionsBanner(
+    transactions: List<com.example.data.model.DetectedTransaction>,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latest = transactions.first()
+    val formattedAmount = "${latest.currency}${String.format(Locale.US, "%.2f", latest.amount)}"
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .specularBorder(
+                shape = RoundedCornerShape(16.dp),
+                borderWidth = 1.dp,
+                alphaTop = 0.35f,
+                alphaBottom = 0.08f
+            )
+            .bounceClick(scaleDown = 0.98f) { onClick() }
+            .testTag("unreviewed_transactions_banner"),
+        color = ObsidianTokens.GlassCard,
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            ObsidianTokens.AccentMint.copy(alpha = 0.14f),
+                            ObsidianTokens.AccentViolet.copy(alpha = 0.06f),
+                            Color.Transparent
+                        )
+                    )
+                )
+                .padding(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ObsidianTokens.AccentMint.copy(alpha = 0.2f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sms,
+                            contentDescription = null,
+                            tint = ObsidianTokens.AccentMint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (transactions.size == 1) "1 New Payment Detected" else "${transactions.size} New Payments Detected",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = ObsidianTokens.TextPrimary
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(100.dp))
+                                    .background(ObsidianTokens.AccentMint)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "SMS",
+                                    style = ObsidianTokens.MicroLabel.copy(
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = Color.Black
+                                    )
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "$formattedAmount at ${latest.merchantOrPayee} • Tap to review & assign",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = ObsidianTokens.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(ObsidianTokens.AccentMint)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Review",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Bold,
+                            color = Color.Black
+                        )
+                    )
+                }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -286,7 +432,7 @@ fun MonthSelector(
     viewModel: TrackerViewModel,
     modifier: Modifier = Modifier
 ) {
-    val selectedMonthYear by viewModel.selectedMonthYear.collectAsState()
+    val selectedMonthYear by viewModel.selectedMonthYear.collectAsStateWithLifecycle()
     val options = viewModel.getMonthYearOptions()
     var showPicker by remember { mutableStateOf(false) }
 
@@ -371,12 +517,12 @@ fun DashboardScreen(
     viewModel: TrackerViewModel,
     modifier: Modifier = Modifier
 ) {
-    val bills by viewModel.bills.collectAsState()
-    val subscriptions by viewModel.subscriptions.collectAsState()
-    val billPayments by viewModel.billPayments.collectAsState()
-    val subPayments by viewModel.payments.collectAsState()
-    val expenses by viewModel.expenses.collectAsState()
-    val selectedMonthYear by viewModel.selectedMonthYear.collectAsState()
+    val bills by viewModel.bills.collectAsStateWithLifecycle()
+    val subscriptions by viewModel.subscriptions.collectAsStateWithLifecycle()
+    val billPayments by viewModel.billPayments.collectAsStateWithLifecycle()
+    val subPayments by viewModel.payments.collectAsStateWithLifecycle()
+    val expenses by viewModel.expenses.collectAsStateWithLifecycle()
+    val selectedMonthYear by viewModel.selectedMonthYear.collectAsStateWithLifecycle()
 
     var activePeriod by remember { mutableStateOf("Monthly") } // "Monthly", "Quarterly", "Yearly", "Lifetime", "Forecast"
 
@@ -665,7 +811,12 @@ fun DashboardScreen(
         modifier = modifier
             .fillMaxSize()
             .testTag("dashboard_analytics_screen"),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(
+            start = ScreenLayoutDefaults.HorizontalPadding,
+            end = ScreenLayoutDefaults.HorizontalPadding,
+            top = ScreenLayoutDefaults.TopPadding,
+            bottom = ScreenLayoutDefaults.ContentBottomPaddingNoFab
+        ),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         // Dashboard Header
